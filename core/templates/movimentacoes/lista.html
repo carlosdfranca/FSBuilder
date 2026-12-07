@@ -17,6 +17,10 @@
     color: var(--text-secondary); border: 1px solid var(--border-color); font-size: .8rem; }
   .mv-btn:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent-primary); }
   .mv-btn:disabled { opacity: .35; cursor: not-allowed; }
+  .mv-grupo { display: inline-flex; align-items: center; gap: .2rem; margin-left: .5rem; padding: .05rem .5rem; border-radius: 999px;
+    font-size: .7rem; white-space: nowrap; color: var(--text-secondary); border: 1px solid var(--border-color); vertical-align: top; }
+  tr.mv-irma > td { background: rgba(59,130,246,.12) !important; }
+  .mv-aviso a { color: inherit; font-weight: 600; text-decoration: underline; margin-right: .6rem; white-space: nowrap; }
   .mv-aviso { padding: .7rem 1rem; border-radius: 12px; margin-bottom: 1rem; font-size: .86rem; color: var(--text-primary);
     background: rgba(251,191,36,.10); border: 1px solid rgba(251,191,36,.32); }
 </style>
@@ -35,7 +39,7 @@
       <a href="{% url 'demonstracao_financeira' %}?fundo={{ fundo.id }}" class="btn btn-outline-secondary"><i class="bi bi-arrow-left me-1"></i>Voltar</a>
       <a href="{% url 'saldos_iniciais_fundo' fundo.id %}" class="btn btn-outline-secondary"><i class="bi bi-flag me-1"></i>Saldos iniciais</a>
       <a href="{% url 'movimentacoes_importar' fundo.id %}" class="btn btn-outline-secondary"><i class="bi bi-upload me-1"></i>Importar planilha</a>
-      {% if pode_lancar %}<button type="button" class="btn btn-primary" id="mvNova"><i class="bi bi-plus-lg me-1"></i>Nova movimentação</button>{% endif %}
+      {% if pode_lancar %}<button type="button" class="btn btn-primary" id="mvNova"><i class="bi bi-plus-lg me-1"></i>Novo lançamento</button>{% endif %}
     </div>
   </div>
 
@@ -60,6 +64,24 @@
     </div>
   </div>
 
+  {% if desbalanceadas %}
+    <div class="mv-aviso" role="status"><i class="bi bi-exclamation-triangle me-1"></i>
+      Débitos e créditos não batem nestas datas (a DF não vai fechar):
+      {% for d in desbalanceadas|slice:":8" %}
+        <a href="?data_ini={{ d.data|date:'Y-m-d' }}&data_fim={{ d.data|date:'Y-m-d' }}">{{ d.data|date:"d/m/Y" }} (R$ {{ d.valor|floatformat:"2g" }})</a>
+      {% endfor %}
+      {% if desbalanceadas|length > 8 %}e outras.{% endif %}
+      {% if pode_lancar %}<div class="small mt-1">Edite o lançamento e adicione a contrapartida que falta.</div>{% endif %}
+    </div>
+  {% endif %}
+  {% if saldos_desbalanceados %}
+    <div class="mv-aviso" role="status"><i class="bi bi-exclamation-triangle me-1"></i>
+      Os saldos iniciais também não fecham:
+      {% for d in saldos_desbalanceados %}{{ d.data|date:"d/m/Y" }} (R$ {{ d.valor|floatformat:"2g" }}) {% endfor %}
+      <a href="{% url 'saldos_iniciais_fundo' fundo.id %}">Conferir saldos iniciais</a>
+    </div>
+  {% endif %}
+
   {% if truncado %}
     <div class="mv-aviso"><i class="bi bi-exclamation-triangle me-1"></i>
       Mostrando as 5.000 movimentações mais recentes do filtro ({{ qtd }} no total). Reduza o período para ver as demais.</div>
@@ -80,9 +102,10 @@
       </tr></thead>
       <tbody>
         {% for m in movimentacoes %}
-        <tr data-id="{{ m.id }}">
+        <tr data-id="{{ m.id }}" data-partida="{{ m.partida }}">
           <td data-order="{{ m.data }}">{{ m.data|slice:"8:10" }}/{{ m.data|slice:"5:7" }}/{{ m.data|slice:":4" }}</td>
-          <td><span class="mv-conta">{{ m.conta }}<span class="mv-sub">{{ m.conta_descricao }}</span></span></td>
+          <td><span class="mv-conta">{{ m.conta }}<span class="mv-sub">{{ m.conta_descricao }}</span></span>
+            {% if m.qtd_linhas > 1 %}<span class="mv-grupo" title="Lançamento com contrapartida"><i class="bi bi-link-45deg"></i>{{ m.qtd_linhas }} linhas</span>{% endif %}</td>
           <td>{{ m.historico }}</td>
           <td>{{ m.documento }}</td>
           <td class="mv-num{% if m.negativo %} mv-neg{% endif %}" data-order="{{ m.valor }}">{{ m.valor|floatformat:"2g" }}</td>
@@ -107,49 +130,23 @@
 </div>
 
 {% if pode_lancar %}
-<div class="modal fade" id="mvModal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog modal-dialog-centered modal-lg modal-fullscreen-sm-down"><div class="modal-content">
-    <form id="mvForm" autocomplete="off">
-      <div class="modal-header"><h5 class="modal-title" id="mvTitulo">Nova movimentação</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button></div>
-      <div class="modal-body">
-        <div class="alert alert-danger" id="mvErro" hidden></div>
-        <div class="row g-3">
-          <div class="col-md-5"><label class="form-label" for="mvData">Data</label>
-            <input type="date" class="form-control" id="mvData" name="data" required></div>
-          <div class="col-md-7"><label class="form-label" for="mvValor">Valor (R$)</label>
-            <input type="text" class="form-control" id="mvValor" name="valor" inputmode="decimal" placeholder="1.234,56 ou -500,00" required>
-            <div class="form-text" id="mvValorDica" aria-live="polite">Positivo aumenta a conta; negativo diminui. Despesas e redutoras ficam negativas.</div></div>
-          <div class="col-12"><label class="form-label" id="mvContaLabel">Conta</label>
-            <div id="mvContaPicker"></div>
-            <input type="hidden" name="conta_id" id="mvContaId"></div>
-          <div class="col-md-8"><label class="form-label" for="mvHistorico">Histórico</label>
-            <input type="text" class="form-control" id="mvHistorico" name="historico" maxlength="255"></div>
-          <div class="col-md-4"><label class="form-label" for="mvDocumento">Documento</label>
-            <input type="text" class="form-control" id="mvDocumento" name="documento" maxlength="60"></div>
-        </div>
-      </div>
-      <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
-        <button type="submit" class="btn btn-primary" id="mvSalvar">Salvar</button></div>
-    </form>
-  </div></div>
-</div>
-
 <div class="modal fade" id="mvExcluirModal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-dialog-centered"><div class="modal-content">
-    <div class="modal-header"><h5 class="modal-title">Excluir movimentação</h5>
+    <div class="modal-header"><h5 class="modal-title">Excluir lançamento</h5>
       <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button></div>
     <div class="modal-body"><div class="alert alert-danger" id="mvExcluirErro" hidden></div>
-      <p class="mb-0" id="mvExcluirTexto"></p></div>
+      <p class="mb-2" id="mvExcluirTexto"></p><ul class="small mb-0" id="mvExcluirLinhas"></ul></div>
     <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
       <button type="button" class="btn btn-danger" id="mvExcluirOk">Excluir</button></div>
   </div></div>
 </div>
 {% include 'movimentacoes/_conta_autocomplete.html' %}
+{% include 'movimentacoes/_lancamento_modal.html' %}
 {{ catalogo_contas|json_script:"ca-catalogo" }}
 {% endif %}
 
 {{ movimentacoes|json_script:"mv-dados" }}
+{{ grupos|json_script:"mv-grupos" }}
 {% endblock %}
 
 {% block scripts %}
@@ -165,39 +162,33 @@ document.addEventListener("DOMContentLoaded", function () {
       info: "_START_–_END_ de _TOTAL_", infoEmpty: "0 movimentações", paginate: { previous: "‹", next: "›" } }
   });
 
+  const tabela = document.getElementById("mvTabela");
+  function destacarIrmas(ev, ligar) {
+    const tr = ev.target.closest("tr[data-partida]");
+    if (!tr || !tr.dataset.partida) return;
+    tabela.querySelectorAll('tr[data-partida="' + tr.dataset.partida + '"]').forEach(function (r) { r.classList.toggle("mv-irma", ligar); });
+  }
+  tabela.addEventListener("mouseover", function (ev) { destacarIrmas(ev, true); });
+  tabela.addEventListener("mouseout", function (ev) { destacarIrmas(ev, false); });
+
   {% if pode_lancar %}
   const CSRF = "{{ csrf_token }}";
-  const URL_CRIAR = "{% url 'movimentacao_criar' fundo.id %}";
-  const URL_EDITAR = "{% url 'movimentacao_editar' fundo.id 0 %}";
   const URL_EXCLUIR = "{% url 'movimentacao_excluir' fundo.id 0 %}";
-  const modal = new bootstrap.Modal(document.getElementById("mvModal"));
+  const grupos = JSON.parse(document.getElementById("mv-grupos").textContent);
   const modalExcluir = new bootstrap.Modal(document.getElementById("mvExcluirModal"));
-  const form = document.getElementById("mvForm");
-  const erro = document.getElementById("mvErro");
-  const ac = contaAutocomplete({
-    container: document.getElementById("mvContaPicker"), hidden: document.getElementById("mvContaId"),
-    labelId: "mvContaLabel", url: "{% url 'contas_buscar' %}", patrimonial: false, fundoId: {{ fundo.id }},
+  const lancamento = lancamentoModal({
     catalogo: JSON.parse(document.getElementById("ca-catalogo").textContent),
-    dicaEl: document.getElementById("mvValorDica")
+    buscarUrl: "{% url 'contas_buscar' %}", soltasUrl: "{% url 'movimentacoes_soltas' fundo.id %}",
+    criarUrl: "{% url 'movimentacao_criar' fundo.id %}", editarUrl: "{% url 'movimentacao_editar' fundo.id 0 %}",
+    fundoId: {{ fundo.id }}, csrf: CSRF
   });
-  let editandoId = null, excluindoId = null;
+  let excluindoId = null;
 
-  function post(url, corpo) {
-    return fetch(url, { method: "POST", headers: { "X-CSRFToken": CSRF, "X-Requested-With": "XMLHttpRequest" }, body: corpo })
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); });
-  }
-  function mensagens(json) {
-    const e = json.errors || {};
-    return [].concat.apply([], Object.keys(e).map(function (k) { return e[k]; })).join(" ") || "Não foi possível salvar.";
-  }
-  function numeroBR(texto) { return String(texto).replace(".", ","); }
+  function linhasDe(m) { return grupos[m.partida] || [m]; }
+  function valorBR(texto) { return Number(texto).toLocaleString("pt-BR", { minimumFractionDigits: 2 }); }
 
   document.getElementById("mvNova").addEventListener("click", function () {
-    editandoId = null;
-    form.reset(); ac.limpar(); erro.hidden = true;
-    document.getElementById("mvTitulo").textContent = "Nova movimentação";
-    document.getElementById("mvData").value = "{{ data_fim|date:'Y-m-d' }}";
-    modal.show();
+    lancamento.novo("{{ data_fim|date:'Y-m-d' }}");
   });
 
   document.getElementById("mvTabela").addEventListener("click", function (ev) {
@@ -205,41 +196,35 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!linha) return;
     const m = dados[linha.dataset.id];
     if (ev.target.closest(".mv-editar")) {
-      editandoId = m.id;
-      form.reset(); erro.hidden = true;
-      document.getElementById("mvTitulo").textContent = "Editar movimentação";
-      document.getElementById("mvData").value = m.data;
-      document.getElementById("mvValor").value = numeroBR(m.valor);
-      document.getElementById("mvHistorico").value = m.historico;
-      document.getElementById("mvDocumento").value = m.documento;
-      ac.definir(m.conta_detalhe);
-      modal.show();
+      lancamento.editar(m, linhasDe(m));
     } else if (ev.target.closest(".mv-excluir")) {
       excluindoId = m.id;
+      const doGrupo = linhasDe(m);
       document.getElementById("mvExcluirErro").hidden = true;
-      document.getElementById("mvExcluirTexto").textContent =
-        "Excluir o lançamento de " + m.data.split("-").reverse().join("/") + " na conta " + m.conta + " (R$ " + numeroBR(m.valor) + ")?";
+      document.getElementById("mvExcluirTexto").textContent = doGrupo.length > 1
+        ? "Excluir o lançamento inteiro de " + m.data.split("-").reverse().join("/") + " (" + doGrupo.length + " linhas)?"
+        : "Excluir o lançamento de " + m.data.split("-").reverse().join("/") + " na conta " + m.conta + "?";
+      const lista = document.getElementById("mvExcluirLinhas");
+      lista.innerHTML = "";
+      doGrupo.forEach(function (l) {
+        const li = document.createElement("li");
+        li.textContent = l.conta + " " + l.conta_descricao + " · " + (l.lado === "D" ? "Débito " : "Crédito ") + valorBR(l.quantia);
+        lista.appendChild(li);
+      });
       modalExcluir.show();
     }
   });
 
-  form.addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    if (!document.getElementById("mvContaId").value) { erro.textContent = "Escolha uma conta da lista."; erro.hidden = false; return; }
-    const url = editandoId ? URL_EDITAR.replace("/0/", "/" + editandoId + "/") : URL_CRIAR;
-    document.getElementById("mvSalvar").disabled = true;
-    post(url, new FormData(form)).then(function (res) {
-      document.getElementById("mvSalvar").disabled = false;
-      if (!res.ok) { erro.textContent = mensagens(res.json); erro.hidden = false; return; }
-      window.location.reload();
-    });
-  });
-
   document.getElementById("mvExcluirOk").addEventListener("click", function () {
-    post(URL_EXCLUIR.replace("/0/", "/" + excluindoId + "/"), new FormData()).then(function (res) {
-      if (!res.ok) { const e = document.getElementById("mvExcluirErro"); e.textContent = mensagens(res.json); e.hidden = false; return; }
-      window.location.reload();
-    });
+    fetch(URL_EXCLUIR.replace("/0/", "/" + excluindoId + "/"),
+      { method: "POST", headers: { "X-CSRFToken": CSRF, "X-Requested-With": "XMLHttpRequest" } })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); })
+      .then(function (res) {
+        if (res.ok) { window.location.reload(); return; }
+        const e = document.getElementById("mvExcluirErro");
+        e.textContent = Object.values(res.json.errors || {}).flat().join(" ") || "Não foi possível excluir.";
+        e.hidden = false;
+      });
   });
   {% endif %}
 });

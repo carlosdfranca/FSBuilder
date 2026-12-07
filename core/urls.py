@@ -42,6 +42,7 @@ urlpatterns = [
 
     # Movimentações e saldos iniciais (por fundo)
     path('fundos/<int:fundo_id>/movimentacoes/', views_movimentacoes.movimentacoes_fundo, name='movimentacoes_fundo'),
+    path('fundos/<int:fundo_id>/movimentacoes/soltas/', views_movimentacoes.movimentacoes_soltas, name='movimentacoes_soltas'),
     path('fundos/<int:fundo_id>/movimentacoes/nova/', views_movimentacoes.movimentacao_criar, name='movimentacao_criar'),
     path('fundos/<int:fundo_id>/movimentacoes/<int:mov_id>/editar/', views_movimentacoes.movimentacao_editar, name='movimentacao_editar'),
     path('fundos/<int:fundo_id>/movimentacoes/<int:mov_id>/excluir/', views_movimentacoes.movimentacao_excluir, name='movimentacao_excluir'),

@@ -822,6 +822,8 @@ class Movimentacao(models.Model):
     historico = models.CharField(max_length=255, blank=True, default="")
     documento = models.CharField(max_length=60, blank=True, default="")
     origem = models.CharField(max_length=10, choices=Origem.choices, default=Origem.MANUAL)
+    # Linhas com o mesmo valor formam um lançamento de partida dobrada (conta principal + contrapartidas)
+    partida = models.UUIDField(null=True, blank=True, db_index=True)
     lote = models.ForeignKey(
         LoteImportacaoMovimentacao,
         on_delete=models.CASCADE,

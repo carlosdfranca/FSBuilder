@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 from collections import Counter
 from datetime import date, datetime
@@ -30,6 +31,8 @@ from usuarios.permissions import (
 from usuarios.utils.company_scope import query_por_empresa_ativa
 
 LIMITE_LINHAS_TELA = 5000
+MAX_LINHAS_LANCAMENTO = 50
+VALOR_MAXIMO = Decimal("1e17")
 LIMITE_BUSCA_CONTAS = 50
 LIMITE_MAIS_USADAS = 6
 _RE_CODIGO_GRUPO = re.compile(r"^\d+(\.\d+)*$")
@@ -44,6 +47,15 @@ def _aviso_periodos(criados) -> str:
         return ""
     nomes = ", ".join(f"{p.ano}{' (Histórico)' if p.status == 'historico' else ''}" for p in sorted(criados, key=lambda p: p.ano))
     return f" Períodos de DF criados automaticamente: {nomes}."
+
+
+def _aviso_desbalanceio(diferencas) -> str:
+    """Frase sobre as datas em que débitos e créditos não batem (vazia se tudo fecha)."""
+    if not diferencas:
+        return ""
+    datas = ", ".join(f"{d:%d/%m/%Y} (R$ {_moeda(abs(v))})" for d, v in diferencas[:5])
+    resto = f" e mais {len(diferencas) - 5} data(s)" if len(diferencas) > 5 else ""
+    return f" Atenção: débitos e créditos não batem em {datas}{resto}. Confira as contrapartidas."
 
 
 def _fundo(request, fundo_id) -> Fundo:
@@ -237,6 +249,8 @@ def _serializar(m: Movimentacao, fechamento: date | None, nomes: dict[str, str] 
         "conta_descricao": m.conta.descricao, "valor": str(m.valor), "historico": m.historico,
         "documento": m.documento, "origem": m.origem, "negativo": m.valor < 0,
         "editavel": not (fechamento and m.data <= fechamento),
+        "partida": str(m.partida) if m.partida else "",
+        "lado": ms.lado_do_valor(m.conta, m.valor), "quantia": str(abs(m.valor)),
         # o cartão da conta selecionada, ao editar, precisa de natureza e caminho do grupo
         "conta_detalhe": _serializar_conta(m.conta, nomes),
     }
@@ -260,9 +274,24 @@ def movimentacoes_fundo(request, fundo_id):
     fechamento = ms.data_fechamento(fundo)
     nomes = _nomes_dos_grupos()
 
+    exibidas = list(qs.order_by("-data", "-id")[:LIMITE_LINHAS_TELA])
+    # Lançamentos completos (mesmo as linhas que o filtro esconde): editar e excluir valem para o grupo todo
+    grupos: dict[str, list[dict]] = {}
+    partidas = {m.partida for m in exibidas if m.partida}
+    if partidas:
+        do_grupo = Movimentacao.objects.filter(fundo=fundo, partida__in=partidas).select_related("conta").order_by("id")
+        for m in do_grupo:
+            grupos.setdefault(str(m.partida), []).append(_serializar(m, fechamento, nomes))
+    itens = [_serializar(m, fechamento, nomes) for m in exibidas]
+    for item in itens:
+        item["qtd_linhas"] = len(grupos.get(item["partida"], ())) or 1
+
     return render(request, "movimentacoes/lista.html", {
         "fundo": fundo,
-        "movimentacoes": [_serializar(m, fechamento, nomes) for m in qs.order_by("-data", "-id")[:LIMITE_LINHAS_TELA]],
+        "movimentacoes": itens,
+        "grupos": grupos,
+        "desbalanceadas": [{"data": d, "valor": abs(v)} for d, v in ms.datas_desbalanceadas(fundo)],
+        "saldos_desbalanceados": [{"data": d, "valor": abs(v)} for d, v in ms.saldos_desbalanceados(fundo)],
         "catalogo_contas": catalogo_do_plano(patrimonial=False),
         "truncado": (totais["qtd"] or 0) > LIMITE_LINHAS_TELA,
         "qtd": totais["qtd"] or 0,
@@ -274,38 +303,77 @@ def movimentacoes_fundo(request, fundo_id):
     })
 
 
-def _dados_movimentacao(request):
-    """Lê e valida o formulário; devolve (dados, None) ou (None, JsonResponse de erro)."""
-    data, valor, conta = _data(request.POST.get("data")), _valor(request.POST.get("valor")), _conta(request)
+def _dados_lancamento(request):
+    """
+    Lê o formulário do lançamento: data, histórico, documento e `linhas` (JSON com conta_id,
+    lado D/C, quantia positiva e mov_id). O sinal é calculado aqui, pela natureza da conta.
+    Devolve (dados, None) ou (None, JsonResponse de erro).
+    """
+    data = _data(request.POST.get("data"))
     if data is None:
         return None, _erro_campo("data", "Informe uma data válida.")
-    if conta is None:
-        return None, _erro_campo("conta", "Escolha uma conta da lista.")
-    if valor is None:
-        return None, _erro_campo("valor", "Informe o valor (ex.: 1.234,56 ou -500,00).")
+    try:
+        brutas = json.loads(request.POST.get("linhas") or "[]")
+        assert isinstance(brutas, list) and all(isinstance(l, dict) for l in brutas)
+    except (ValueError, AssertionError):
+        return None, _erro_campo("__all__", "Não foi possível ler as linhas do lançamento.")
+    if not brutas or len(brutas) > MAX_LINHAS_LANCAMENTO:
+        return None, _erro_campo("__all__", f"Informe de 2 a {MAX_LINHAS_LANCAMENTO} linhas.")
+
+    contas = Conta.objects.in_bulk([i for i in (_inteiro(l.get("conta_id")) for l in brutas) if i])
+    linhas = []
+    for i, bruta in enumerate(brutas):
+        conta = contas.get(_inteiro(bruta.get("conta_id")))
+        quantia = _valor(str(bruta.get("quantia") or ""))
+        lado = bruta.get("lado")
+        if conta is None:
+            return None, _erro_linha(i, "Escolha uma conta da lista.")
+        if lado not in (ms.DEBITO, ms.CREDITO):
+            return None, _erro_linha(i, "Escolha débito ou crédito.")
+        if quantia is None or quantia <= 0 or quantia >= VALOR_MAXIMO:
+            return None, _erro_linha(i, "Informe um valor maior que zero.")
+        linhas.append({
+            "conta": conta, "valor": ms.valor_com_sinal(conta, lado, quantia),
+            "mov_id": _inteiro(bruta.get("mov_id")),
+        })
     return {
-        "data": data, "conta": conta, "valor": valor,
+        "data": data, "linhas": linhas,
         "historico": (request.POST.get("historico") or "").strip(),
         "documento": (request.POST.get("documento") or "").strip(),
     }, None
+
+
+def _erro_linha(indice: int, mensagem: str) -> JsonResponse:
+    return JsonResponse(
+        {"ok": False, "errors": {"__all__": [mensagem]}, "linhas": {str(indice): mensagem}}, status=400
+    )
+
+
+def _gravar_lancamento(request, fundo, mov_base=None):
+    dados, erro = _dados_lancamento(request)
+    if erro:
+        return erro
+    try:
+        movs = ms.salvar_lancamento(
+            fundo, dados["data"], dados["linhas"], request.user,
+            historico=dados["historico"], documento=dados["documento"], mov_base=mov_base,
+        )
+    except ms.LancamentoInvalido as exc:
+        return JsonResponse(
+            {"ok": False, "errors": {"__all__": exc.messages},
+             "linhas": {str(i): m for i, m in exc.por_linha.items()}},
+            status=400,
+        )
+    except ValidationError as exc:
+        return _erros(exc)
+    return JsonResponse({"ok": True, "qtd": len(movs)})
 
 
 @login_required
 @company_can_manage_movimentacoes
 @require_POST
 def movimentacao_criar(request, fundo_id):
-    fundo = _fundo(request, fundo_id)
-    dados, erro = _dados_movimentacao(request)
-    if erro:
-        return erro
-    try:
-        mov = ms.criar_movimentacao(
-            fundo, dados["conta"], dados["data"], dados["valor"], request.user,
-            historico=dados["historico"], documento=dados["documento"],
-        )
-    except ValidationError as exc:
-        return _erros(exc)
-    return JsonResponse({"ok": True, "item": _serializar(mov, ms.data_fechamento(fundo))})
+    return _gravar_lancamento(request, _fundo(request, fundo_id))
 
 
 @login_required
@@ -317,33 +385,42 @@ def movimentacao_editar(request, fundo_id, mov_id):
     if mov.lote_id:
         return JsonResponse({"ok": False, "errors": {"__all__": [
             "Movimentação importada: desfaça o lote para corrigi-la ou lance um ajuste."]}}, status=400)
-    dados, erro = _dados_movimentacao(request)
-    if erro:
-        return erro
-    try:
-        mov = ms.editar_movimentacao(
-            mov, request.user, conta=dados["conta"], data=dados["data"], valor=dados["valor"],
-            historico=dados["historico"], documento=dados["documento"],
-        )
-    except ValidationError as exc:
-        return _erros(exc)
-    return JsonResponse({"ok": True, "item": _serializar(mov, ms.data_fechamento(fundo))})
+    return _gravar_lancamento(request, fundo, mov)
 
 
 @login_required
 @company_can_manage_movimentacoes
 @require_POST
 def movimentacao_excluir(request, fundo_id, mov_id):
+    """Exclui o lançamento inteiro (todas as linhas vinculadas)."""
     fundo = _fundo(request, fundo_id)
     mov = get_object_or_404(Movimentacao, id=mov_id, fundo=fundo)
     if mov.lote_id:
         return JsonResponse({"ok": False, "errors": {"__all__": [
             "Movimentação importada: desfaça o lote para removê-la."]}}, status=400)
     try:
-        ms.excluir_movimentacao(mov)
+        qtd = ms.excluir_lancamento(mov)
     except ValidationError as exc:
         return _erros(exc)
-    return JsonResponse({"ok": True})
+    return JsonResponse({"ok": True, "qtd": qtd})
+
+
+@login_required
+@company_can_manage_movimentacoes
+@require_GET
+def movimentacoes_soltas(request, fundo_id):
+    """Movimentações manuais ainda sem lançamento numa data: candidatas a contrapartida."""
+    fundo = _fundo(request, fundo_id)
+    data = _data(request.GET.get("data"))
+    if data is None:
+        return JsonResponse({"itens": []})
+    qs = (
+        Movimentacao.objects.filter(fundo=fundo, data=data, partida__isnull=True, lote__isnull=True)
+        .exclude(id=_inteiro(request.GET.get("exceto")) or 0)
+        .select_related("conta").order_by("id")[:30]
+    )
+    fechamento, nomes = ms.data_fechamento(fundo), _nomes_dos_grupos()
+    return JsonResponse({"itens": [_serializar(m, fechamento, nomes) for m in qs]})
 
 
 # ------------------------------------------------------------------ importação
@@ -373,6 +450,11 @@ def _resposta_importacao(fazer):
                              "total": len(exc.messages)}, status=400)
 
 
+def _datas_desbalanceadas_do_lote(fundo, lote):
+    datas = set(lote.movimentacoes.values_list("data", flat=True))
+    return [(d, v) for d, v in ms.datas_desbalanceadas(fundo) if d in datas]
+
+
 def _importar_post(request, fundo):
     if not _pode_lancar(request):
         return JsonResponse({"ok": False, "erros": [{"linha": None, "mensagem": "Sem permissão para importar."}], "total": 1}, status=403)
@@ -385,7 +467,10 @@ def _importar_post(request, fundo):
         lote = importar_movimentacoes(fundo, arquivo.name, arquivo.read(), request.user, periodos_criados=criados)
         return {
             "qtd": lote.qtd_linhas,
-            "mensagem": f"{lote.qtd_linhas} movimentação(ões) importada(s)." + _aviso_periodos(criados),
+            "mensagem": (
+                f"{lote.qtd_linhas} movimentação(ões) importada(s)." + _aviso_periodos(criados)
+                + _aviso_desbalanceio(_datas_desbalanceadas_do_lote(fundo, lote))
+            ),
         }
     return _resposta_importacao(fazer)
 

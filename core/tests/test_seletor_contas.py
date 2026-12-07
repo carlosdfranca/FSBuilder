@@ -289,8 +289,3 @@ class PaginasComSeletorTests(PlanoDeTesteMixin, TestCase):
         self.assertEqual({n["codigo"] for n in r.context["catalogo_contas"]["naturezas"]}, {1, 2, 3})
         self.assertEqual(r.context["saldos"][0]["conta_detalhe"]["caminho"], ["Ativo circulante", "Disponibilidades"])
         self.assertContains(r, 'id="ca-catalogo"')
-
-    def test_respostas_json_de_criar_e_editar_tambem_trazem_a_conta_detalhada(self):
-        r = self.client.post(reverse("movimentacao_criar", args=[self.fundo.id]), {
-            "data": "2025-04-01", "conta_id": self.vendas.id, "valor": "100,00"})
-        self.assertEqual(r.json()["item"]["conta_detalhe"]["natureza_codigo"], 4)

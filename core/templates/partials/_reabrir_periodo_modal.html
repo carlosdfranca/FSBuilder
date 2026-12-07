@@ -1,5 +1,5 @@
-{# Modal "Reabrir período" (sair de Finalizada exige motivo; o servidor registra quem e quando).
-   Uso: const motivo = await pedirMotivoReabertura(); // texto, ou null se a pessoa cancelou #}
+{% comment %} Modal "Reabrir período" (sair de Finalizada exige motivo; o servidor registra quem e quando).
+   Uso: const motivo = await pedirMotivoReabertura(); // texto, ou null se a pessoa cancelou {% endcomment %}
 <div class="modal fade" id="modalReabrirPeriodo" tabindex="-1" aria-labelledby="modalReabrirPeriodoLabel" aria-hidden="true">
   <div class="modal-dialog modal-dialog-centered">
     <form class="modal-content" id="formReabrirPeriodo" novalidate>
