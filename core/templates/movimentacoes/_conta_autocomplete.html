@@ -1,6 +1,6 @@
-{# Seletor de contas do plano: filtros por natureza e grupo, busca, atalhos "mais usadas", cartão da conta escolhida e dica de sinal.
-   contaAutocomplete({ container, hidden, url, patrimonial, fundoId, catalogo, dicaEl, labelId, onSelect })
-   -> { definir(conta|null), limpar(), focar() }   (catalogo vem de catalogo_do_plano, via json_script) #}
+{% comment %} Seletor de contas do plano: filtros por natureza e grupo, busca, atalhos "mais usadas", cartão da conta escolhida e dica de sinal.
+   contaAutocomplete({ container, hidden, url, patrimonial, fundoId, catalogo, dicaEl, labelId, onSelect, onClear })
+   -> { definir(conta|null), limpar(), focar() }   (catalogo vem de catalogo_do_plano, via json_script) {% endcomment %}
 {% include 'partials/_autocomplete.html' %}
 <style>
   .cp-n1 { --nat: 59,130,246; }   /* Ativo */
@@ -286,7 +286,7 @@ window.contaAutocomplete = (function () {
       atualizarFiltros();
       atualizarDica(null);
     }
-    function trocar() { mostrarBusca(); ac.abrir(); }
+    function trocar() { mostrarBusca(); if (cfg.onClear) cfg.onClear(); ac.abrir(); }
     function limpar() {
       estado.natureza = ultimo.natureza; estado.grupo = ultimo.grupo;  // reabre com o último filtro
       mostrarBusca();

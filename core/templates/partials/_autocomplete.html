@@ -1,9 +1,9 @@
-{# Autocomplete genérico (padrão combobox/listbox, acessível).
+{% comment %} Autocomplete genérico (padrão combobox/listbox, acessível).
    autocomplete({ input, hidden, url, params, resultsKey, label(item), render(item, li, entrada), isDisabled(item),
                   emptyText, onSelect(item), entries(json), onEstado(estado, json), liveText(json, itens) })
    - params: objeto ou função (lida a cada busca).
    - entries(json): opcional; devolve [{tipo:"cabecalho"|"item"|"rodape"|"vazio", ...}] para montar a lista
-     (cabeçalhos, atalhos, rodapé). Sem ela, a lista é json[resultsKey]. #}
+     (cabeçalhos, atalhos, rodapé). Sem ela, a lista é json[resultsKey]. {% endcomment %}
 <style>
   .ca-wrap { position: relative; }
   .ca-list { position: absolute; z-index: 1056; left: 0; right: 0; top: 100%; max-height: min(50vh, 20rem); overflow-y: auto;

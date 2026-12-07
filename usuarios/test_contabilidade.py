@@ -1,4 +1,5 @@
 """Perfil Contabilidade: escritório com vários usuários, vinculado a empresas."""
+import json
 from datetime import date, timedelta
 from decimal import Decimal as D
 
@@ -185,13 +186,19 @@ class PapelEPermissoesTests(ContabilidadeMixin, TestCase):
         caixa = Conta.objects.create(
             codigo="1.01", descricao="Caixa", tipo="A", nivel=2, natureza=1, conta_superior=Conta.objects.get(codigo="1")
         )
+        banco = Conta.objects.create(
+            codigo="1.02", descricao="Banco", tipo="A", nivel=2, natureza=1, conta_superior=Conta.objects.get(codigo="1")
+        )
         self.client.force_login(self.contador)
         r = self.client.post(
             reverse("movimentacao_criar", args=[self.fundo_a.id]),
-            {"data": "2025-03-10", "conta_id": caixa.id, "valor": "10,00"},
+            {"data": "2025-03-10", "linhas": json.dumps([
+                {"conta_id": caixa.id, "lado": "D", "quantia": "10,00"},
+                {"conta_id": banco.id, "lado": "C", "quantia": "10,00"},
+            ])},
         )
         self.assertEqual(r.status_code, 200)
-        m = Movimentacao.objects.get()
+        m = Movimentacao.objects.get(conta=caixa)
         self.assertEqual((m.empresa, m.criado_por), (self.a, self.contador))
 
     def test_contador_nao_lanca_em_empresa_sem_vinculo(self):

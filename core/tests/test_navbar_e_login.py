@@ -1,10 +1,11 @@
 """Regressão: toda página interna precisa do menu (o base.html não o inclui) e o login respeita o `next`."""
 import pathlib
+from pathlib import Path
 import re
 from datetime import date
 
 from django.conf import settings
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from df.models import Fundo, PeriodoDF
@@ -89,3 +90,17 @@ class LoginNextTests(TestCase):
 
     def test_sem_next_vai_para_a_pagina_inicial(self):
         self.assertRedirects(self.entrar(), settings.LOGIN_REDIRECT_URL, fetch_redirect_response=False)
+
+
+class ComentariosDeTemplateTests(SimpleTestCase):
+    def test_comentario_de_chaves_cerquilha_nao_ocupa_varias_linhas(self):
+        """`{# #}` só vale numa linha; em várias, o texto aparece na tela. Use {% comment %}."""
+        raiz = Path(settings.BASE_DIR)
+        quebrados = []
+        for arquivo in raiz.rglob("*.html"):
+            if {"venv", "staticfiles", "node_modules"} & set(arquivo.relative_to(raiz).parts):
+                continue
+            for numero, linha in enumerate(arquivo.read_text(encoding="utf-8").splitlines(), 1):
+                if "{#" in linha and "#}" not in linha.split("{#", 1)[1]:
+                    quebrados.append(f"{arquivo.relative_to(raiz)}:{numero}")
+        self.assertEqual(quebrados, [])

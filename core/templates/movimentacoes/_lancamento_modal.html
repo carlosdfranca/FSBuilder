@@ -1,0 +1,486 @@
+{% comment %} Modal de lançamento com contrapartidas (partida dobrada). A pessoa digita valores positivos e escolhe D/C;
+   o sinal gravado é calculado no servidor pela natureza da conta.
+   lancamentoModal({ catalogo, buscarUrl, soltasUrl, criarUrl, editarUrl, fundoId, csrf })
+   -> { novo(dataISO), editar(mov, linhasDoLancamento) }   (precisa de movimentacoes/_conta_autocomplete.html) {% endcomment %}
+<style>
+  /* dentro do modal rolável a lista de contas entra no fluxo; flutuando ela seria cortada pelo rodapé */
+  #mvModal .ca-list { position: static; max-height: 15rem; }
+  #mvModal .cp-busca__icone, #mvModal .cp-limpar { top: 1.1rem; }  /* centro do campo, não do campo + lista */
+  @media (max-width: 575.98px) {
+    #mvModal .modal-footer { flex-direction: row; flex-wrap: wrap; }
+    #mvModal .modal-footer > .btn { flex: 1 1 0; width: auto; margin: 0 .25rem; }
+  }
+  .lc-secao { margin-top: 1.1rem; }
+  .lc-titulo { font-size: .72rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--text-muted); margin-bottom: .45rem; }
+  .lc-linha { display: grid; grid-template-columns: minmax(0, 1fr) auto 11rem 2.25rem; gap: .6rem; align-items: center;
+    padding: .55rem .7rem; margin-bottom: .45rem; border-radius: 12px; background: var(--surface-3);
+    border: 1px solid var(--border-color); border-left: 4px solid rgb(var(--nat, 148,163,184)); }
+  .lc-linha.tem-erro { border-color: #ef4444; }
+  .lc-linha--principal { grid-template-columns: auto minmax(0, 1fr) 11rem; border-left-width: 1px; background: transparent; padding-left: .7rem; }
+  .lc-conta { min-width: 0; font-size: .86rem; color: var(--text-primary); }
+  .lc-conta b { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin-right: .35rem; }
+  .lc-efeito { display: block; font-size: .74rem; color: var(--text-muted); }
+  .lc-erro { grid-column: 1 / -1; font-size: .78rem; color: #ef4444; }
+  .lc-linha .lc-dc { justify-self: start; }
+  .lc-resto { grid-column: 1 / -1; justify-self: end; margin-right: 2.85rem; border: 1px dashed var(--accent-primary); border-radius: 999px;
+    background: transparent; color: var(--text-primary); font-size: .76rem; font-weight: 600; padding: .2rem .75rem; cursor: pointer; }
+  .lc-resto:hover { background: var(--surface-2); border-style: solid; }
+  .lc-resto[hidden] { display: none; }
+  @media (max-width: 575.98px) { .lc-resto { order: 4; margin-right: 0; } }
+  .lc-dc { display: inline-flex; border: 1px solid var(--border-color); border-radius: 999px; overflow: hidden; background: var(--surface-2); }
+  .lc-dc button { border: 0; background: transparent; color: var(--text-muted); font-size: .76rem; font-weight: 700; padding: .3rem .7rem; cursor: pointer; }
+  .lc-dc button[aria-pressed="true"] { background: var(--accent-primary); color: #fff; }
+  .lc-dc button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
+  .lc-valor { text-align: right; font-variant-numeric: tabular-nums; }
+  .lc-remover { width: 2.25rem; height: 2.25rem; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-muted); cursor: pointer; }
+  .lc-remover:hover { color: #ef4444; border-color: #ef4444; }
+  .lc-add { width: 100%; border-style: dashed; }
+  .lc-picker { padding: .75rem; border-radius: 12px; border: 1px dashed var(--accent-primary); margin-bottom: .45rem; }
+  .lc-soltas { margin-top: .6rem; font-size: .82rem; }
+  .lc-solta { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: space-between; padding: .4rem .7rem;
+    border: 1px solid var(--border-color); border-radius: 10px; margin-bottom: .35rem; }
+  .lc-barra { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.4rem; width: 100%; margin: 0 0 .5rem; padding: .6rem .85rem;
+    border-radius: 12px; font-size: .85rem; font-variant-numeric: tabular-nums;
+    background: rgba(251,191,36,.12); border: 1px solid rgba(251,191,36,.4); }
+  .lc-barra.is-fechado { background: rgba(34,197,94,.12); border-color: rgba(34,197,94,.45); }
+  .lc-barra__status { margin-left: auto; font-weight: 700; }
+  @media (max-width: 575.98px) {
+    .lc-linha, .lc-linha--principal { grid-template-columns: 1fr auto; }
+    .lc-linha .lc-conta { grid-column: 1 / -1; }
+    .lc-linha .lc-valor { grid-column: 1 / -1; order: 3; }
+    .lc-barra__status { margin-left: 0; width: 100%; }
+  }
+</style>
+
+<div class="modal fade" id="mvModal" tabindex="-1" aria-labelledby="mvTitulo" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-scrollable modal-lg modal-fullscreen-sm-down">
+    <form class="modal-content" id="mvForm" autocomplete="off" novalidate>
+      <div class="modal-header">
+        <h5 class="modal-title" id="mvTitulo">Novo lançamento</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+      </div>
+      <div class="modal-body">
+        <div class="alert alert-danger" id="mvErro" role="alert" hidden></div>
+        <div class="row g-3">
+          <div class="col-md-3"><label class="form-label" for="mvData">Data</label>
+            <input type="date" class="form-control" id="mvData" required></div>
+          <div class="col-md-6"><label class="form-label" for="mvHistorico">Histórico</label>
+            <input type="text" class="form-control" id="mvHistorico" maxlength="255"></div>
+          <div class="col-md-3"><label class="form-label" for="mvDocumento">Documento</label>
+            <input type="text" class="form-control" id="mvDocumento" maxlength="60"></div>
+        </div>
+
+        <div class="lc-secao">
+          <div class="lc-titulo" id="mvContaLabel">Conta principal</div>
+          <div id="mvContaPicker"></div>
+          <input type="hidden" id="mvContaId">
+          <div class="lc-linha lc-linha--principal mt-2" id="lcPrincipal">
+            <span id="lcPrincipalDC"></span>
+            <span class="lc-efeito" id="lcPrincipalEfeito" aria-live="polite"></span>
+            <input type="text" class="form-control lc-valor" id="lcPrincipalValor" inputmode="decimal" placeholder="0,00" aria-label="Valor da conta principal (R$)">
+            <span class="lc-erro" id="lcPrincipalErro" hidden></span>
+          </div>
+        </div>
+
+        <div class="lc-secao">
+          <div class="lc-titulo">Contrapartidas</div>
+          <div id="lcLinhas"></div>
+          <div class="lc-picker" id="lcPickerBloco" hidden>
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="small fw-semibold" id="lcPickerLabel">Escolha a conta da contrapartida</span>
+              <button type="button" class="btn btn-sm btn-link" id="lcPickerFechar">Cancelar</button>
+            </div>
+            <div class="small text-danger mb-2" id="lcPickerAviso" role="alert" hidden></div>
+            <div id="lcPicker"></div>
+            <input type="hidden" id="lcPickerId">
+          </div>
+          <button type="button" class="btn btn-outline-secondary lc-add" id="lcAdicionar"><i class="bi bi-plus-lg me-1"></i>Adicionar contrapartida</button>
+          <div class="lc-soltas" id="lcSoltas" hidden></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="lc-barra" id="lcBarra" aria-live="polite">
+          <span>Débitos <strong id="lcDeb">0,00</strong></span>
+          <span>Créditos <strong id="lcCred">0,00</strong></span>
+          <span class="lc-barra__status" id="lcStatus"></span>
+        </div>
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="mvSalvar" disabled>Salvar lançamento</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+window.lancamentoModal = function (cfg) {
+  const $id = function (id) { return document.getElementById(id); };
+  const modal = bootstrap.Modal.getOrCreateInstance($id("mvModal"));
+  const form = $id("mvForm"), erro = $id("mvErro"), dataEl = $id("mvData");
+  const valorPrincipal = $id("lcPrincipalValor"), linhasEl = $id("lcLinhas");
+
+  // principal e contrapartidas: { conta, lado: "D"|"C", centavos, mov_id, solta, auto, valorEl, erroEl, efeitoEl, caixa }
+  let principal, contras, editandoId, originais, soltas, enviando, seqSoltas = 0;
+
+  // ── utilidades ───────────────────────────────────────────────────
+  function el(tag, classe, texto) {
+    const e = document.createElement(tag);
+    if (classe) e.className = classe;
+    if (texto != null) e.textContent = texto;
+    return e;
+  }
+  function paraCentavos(texto) {
+    let t = String(texto).replace(/[R$\s]/g, "");
+    if (!t) return 0;
+    if (t.indexOf(",") >= 0) t = t.replace(/\./g, "").replace(",", ".");
+    else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, "");
+    const n = Number(t);
+    return /^\d*\.?\d*$/.test(t) && isFinite(n) ? Math.round(n * 100) : NaN;
+  }
+  function moeda(c) { return (c / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function oposto(lado) { return lado === "D" ? "C" : "D"; }
+  function ladoPadrao(c) {  // o lado que aumenta a conta; redutoras "(-)" no contrário
+    const aumenta = c.natureza_codigo === 1 ? "D" : "C";
+    return c.descricao.trim().indexOf("(-)") === 0 ? oposto(aumenta) : aumenta;
+  }
+  function efeito(c, lado) {
+    if (!c) return "";
+    const sobe = (lado === "D") === (c.natureza_codigo === 1);
+    const alvo = { 1: "o ativo", 2: "a obrigação", 3: "o patrimônio líquido", 4: "o resultado" }[c.natureza_codigo];
+    return (lado === "D" ? "Débito: " : "Crédito: ") + (sobe ? "aumenta " : "reduz ") + alvo;
+  }
+  function seletorDC(lado, aoMudar) {
+    const g = el("span", "lc-dc");
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-label", "Débito ou crédito");
+    [["D", "Débito"], ["C", "Crédito"]].forEach(function (op) {
+      const b = el("button", null, op[0]);
+      b.type = "button"; b.title = op[1];
+      b.setAttribute("aria-label", op[1]);
+      b.setAttribute("aria-pressed", lado === op[0] ? "true" : "false");
+      b.addEventListener("click", function () { aoMudar(op[0]); });
+      g.appendChild(b);
+    });
+    return g;
+  }
+  function ligarValor(input, linha, aoDigitar) {
+    input.addEventListener("input", function () {
+      const c = paraCentavos(input.value);
+      linha().centavos = c || 0;
+      input.classList.toggle("is-invalid", isNaN(c));
+      if (aoDigitar) aoDigitar();
+      atualizar();
+    });
+    input.addEventListener("blur", function () {
+      if (linha().centavos && !input.classList.contains("is-invalid")) input.value = moeda(linha().centavos);
+    });
+    input.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      if (!$id("mvSalvar").disabled) form.requestSubmit();
+      else abrirPicker();
+    });
+  }
+
+  // ── conta principal ──────────────────────────────────────────────
+  const acPrincipal = contaAutocomplete({
+    container: $id("mvContaPicker"), hidden: $id("mvContaId"), labelId: "mvContaLabel", url: cfg.buscarUrl,
+    patrimonial: false, fundoId: cfg.fundoId, catalogo: cfg.catalogo,
+    onSelect: function (c) {
+      principal.conta = c;
+      definirLadoPrincipal(ladoPadrao(c));
+    },
+    onClear: function () { principal.conta = null; desenharPrincipal(); atualizar(); }
+  });
+  function definirLadoPrincipal(lado) {
+    principal.lado = lado;
+    // contrapartidas que a pessoa não inverteu à mão acompanham o lado oposto
+    contras.forEach(function (l) { if (l.auto) l.lado = oposto(lado); });
+    desenharPrincipal();
+    desenharLinhas();
+    atualizar();
+  }
+  function desenharPrincipal() {
+    const alvo = $id("lcPrincipalDC");
+    alvo.innerHTML = "";
+    alvo.appendChild(seletorDC(principal.lado, definirLadoPrincipal));
+    $id("lcPrincipalEfeito").textContent = principal.conta ? efeito(principal.conta, principal.lado) : "Escolha a conta e informe o valor.";
+  }
+  ligarValor(valorPrincipal, function () { return principal; }, function () {
+    // caso comum (1 para 1): a única contrapartida acompanha o valor principal
+    if (contras.length === 1 && contras[0].auto) {
+      contras[0].centavos = principal.centavos;
+      contras[0].valorEl.value = principal.centavos ? moeda(principal.centavos) : "";
+    }
+  });
+
+  // ── contrapartidas ───────────────────────────────────────────────
+  const acContra = contaAutocomplete({
+    container: $id("lcPicker"), hidden: $id("lcPickerId"), labelId: "lcPickerLabel", url: cfg.buscarUrl,
+    patrimonial: false, fundoId: cfg.fundoId, catalogo: cfg.catalogo,
+    onSelect: function (c) { setTimeout(function () { adicionar(c); }, 0); }
+  });
+  function contaEmUso(id) {
+    return (principal.conta && principal.conta.id === id) || contras.some(function (l) { return l.conta.id === id; });
+  }
+  function totais() {
+    let d = 0, c = 0;
+    [principal].concat(contras).forEach(function (l) {
+      if (!l.conta) return;
+      if (l.lado === "D") d += l.centavos; else c += l.centavos;
+    });
+    return { d: d, c: c };
+  }
+  // a lista abre dentro do corpo rolável: traz o seletor para a área visível
+  $id("mvForm").addEventListener("focusin", function (e) {
+    const bloco = e.target.closest(".cp");
+    if (bloco && e.target.matches(".cp-busca input")) setTimeout(function () { bloco.scrollIntoView({ block: "start", behavior: "smooth" }); }, 250);
+  });
+  function abrirPicker() {
+    $id("lcPickerBloco").hidden = false;
+    $id("lcAdicionar").hidden = true;
+    $id("lcPickerAviso").hidden = true;
+    acContra.limpar();
+    acContra.focar();
+  }
+  function fecharPicker() {
+    $id("lcPickerBloco").hidden = true;
+    $id("lcAdicionar").hidden = false;
+    acContra.limpar();
+  }
+  function adicionar(conta) {
+    if (contaEmUso(conta.id)) {
+      acContra.limpar();
+      $id("lcPickerAviso").textContent = "A conta " + conta.codigo + " já está neste lançamento.";
+      $id("lcPickerAviso").hidden = false;
+      return;
+    }
+    const t = totais(), falta = t.d - t.c;
+    // já nasce com o que falta fechar, no lado que fecha
+    const lado = falta > 0 ? "C" : falta < 0 ? "D" : oposto(principal.lado);
+    contras.push({ conta: conta, lado: lado, centavos: Math.abs(falta), auto: lado === oposto(principal.lado) });
+    fecharPicker();
+    desenharLinhas();
+    atualizar();
+    const nova = contras[contras.length - 1];
+    nova.valorEl.focus();
+    nova.valorEl.select();
+  }
+  function remover(i) {
+    contras.splice(i, 1);
+    desenharLinhas();
+    desenharSoltas();
+    atualizar();
+  }
+  function desenharLinhas() {
+    linhasEl.innerHTML = "";
+    contras.forEach(function (l, i) {
+      const caixa = el("div", "lc-linha cp-n" + l.conta.natureza_codigo);
+      const texto = el("div", "lc-conta");
+      texto.appendChild(el("b", null, l.conta.codigo));
+      texto.appendChild(el("span", null, l.conta.descricao));
+      l.efeitoEl = el("span", "lc-efeito", efeito(l.conta, l.lado) + (l.solta ? " · já lançada, será vinculada" : ""));
+      texto.appendChild(l.efeitoEl);
+      const dc = seletorDC(l.lado, function (lado) { l.lado = lado; l.auto = false; desenharLinhas(); atualizar(); });
+      const input = el("input", "form-control lc-valor");
+      input.type = "text"; input.inputMode = "decimal"; input.placeholder = "0,00";
+      input.setAttribute("aria-label", "Valor da contrapartida " + l.conta.codigo);
+      input.value = l.centavos ? moeda(l.centavos) : "";
+      ligarValor(input, function () { return l; }, function () { l.auto = false; });
+      const x = el("button", "lc-remover");
+      x.type = "button";
+      x.setAttribute("aria-label", "Remover contrapartida " + l.conta.codigo);
+      x.innerHTML = '<i class="bi bi-x-lg" aria-hidden="true"></i>';
+      x.addEventListener("click", function () { remover(i); });
+      l.erroEl = el("span", "lc-erro");
+      l.erroEl.hidden = true;
+      l.restoEl = el("button", "lc-resto");
+      l.restoEl.type = "button";
+      l.restoEl.hidden = true;
+      l.restoEl.addEventListener("click", function () { usarRestante(l); });
+      l.valorEl = input; l.caixa = caixa;
+      [texto, dc, input, x, l.restoEl, l.erroEl].forEach(function (e) { caixa.appendChild(e); });
+      linhasEl.appendChild(caixa);
+    });
+  }
+
+  // ── movimentações soltas da data (para não digitar de novo o que já existe) ──
+  function carregarSoltas() {
+    soltas = [];
+    desenharSoltas();
+    // só ao completar uma movimentação antiga, sem lançamento
+    if (!editandoId || originais.length > 1 || !dataEl.value) return;
+    const minha = ++seqSoltas;
+    fetch(cfg.soltasUrl + "?data=" + encodeURIComponent(dataEl.value) + "&exceto=" + editandoId,
+      { headers: { "X-Requested-With": "XMLHttpRequest" } })
+      .then(function (r) { return r.ok ? r.json() : { itens: [] }; })
+      .then(function (j) { if (minha === seqSoltas) { soltas = j.itens; desenharSoltas(); } })
+      .catch(function () {});
+  }
+  function desenharSoltas() {
+    const caixa = $id("lcSoltas");
+    const livres = (soltas || []).filter(function (s) { return !contaEmUso(s.conta_id); });
+    caixa.innerHTML = "";
+    caixa.hidden = !livres.length;
+    if (!livres.length) return;
+    caixa.appendChild(el("div", "lc-titulo", "Lançamentos soltos desta data"));
+    livres.forEach(function (s) {
+      const linha = el("div", "lc-solta");
+      linha.appendChild(el("span", null, s.conta + " " + s.conta_descricao + " · " + (s.lado === "D" ? "Débito " : "Crédito ") +
+        moeda(Math.round(Number(s.quantia) * 100))));
+      const b = el("button", "btn btn-sm btn-outline-primary", "Usar como contrapartida");
+      b.type = "button";
+      b.addEventListener("click", function () {
+        contras.push({ conta: s.conta_detalhe, lado: s.lado, centavos: Math.round(Number(s.quantia) * 100),
+          mov_id: s.id, solta: true, auto: false });
+        desenharLinhas(); desenharSoltas(); atualizar();
+      });
+      linha.appendChild(b);
+      caixa.appendChild(linha);
+    });
+  }
+  dataEl.addEventListener("change", function () {
+    contras = contras.filter(function (l) { return !l.solta; });
+    desenharLinhas(); carregarSoltas(); atualizar();
+  });
+
+  // ── barra de fechamento ──────────────────────────────────────────
+  function motivoParaNaoSalvar(t) {
+    if (!dataEl.value) return "Informe a data.";
+    if (!principal.conta) return "Escolha a conta principal.";
+    if (!principal.centavos) return "Informe o valor da conta principal.";
+    if (!contras.length) return "Adicione ao menos uma contrapartida.";
+    if (contras.some(function (l) { return !l.centavos; })) return "Há contrapartida sem valor.";
+    if (form.querySelector(".lc-valor.is-invalid")) return "Há um valor inválido.";
+    if (t.d !== t.c) return "Faltam R$ " + moeda(Math.abs(t.d - t.c)) + " em " + (t.d > t.c ? "crédito." : "débito.");
+    return "";
+  }
+  // ── "usar o restante": o valor que esta linha precisa ter para o lançamento fechar ──
+  function restanteDe(linha, t) {
+    if (!principal.conta || !principal.centavos) return null;
+    // saldo (débitos - créditos) de todas as outras linhas
+    const outras = t.d - t.c - (linha.lado === "D" ? linha.centavos : -linha.centavos);
+    const lado = outras > 0 ? "C" : "D";
+    const centavos = Math.abs(outras);
+    if (!centavos || (lado === linha.lado && centavos === linha.centavos)) return null;  // nada a completar
+    if (lado !== linha.lado && linha.centavos) return null;  // não inverte um valor já digitado
+    return { lado: lado, centavos: centavos };
+  }
+  function usarRestante(linha) {
+    const resto = restanteDe(linha, totais());
+    if (!resto) return;
+    linha.auto = false;
+    linha.centavos = resto.centavos;
+    if (linha.lado !== resto.lado) { linha.lado = resto.lado; desenharLinhas(); }
+    linha.valorEl.value = moeda(resto.centavos);
+    linha.valorEl.classList.remove("is-invalid");
+    atualizar();
+    linha.valorEl.focus();
+  }
+  function atualizar() {
+    const t = totais(), motivo = motivoParaNaoSalvar(t);
+    $id("lcDeb").textContent = moeda(t.d);
+    $id("lcCred").textContent = moeda(t.c);
+    const removidas = originais.filter(function (id) {
+      return id !== editandoId && !contras.some(function (l) { return l.mov_id === id; });
+    }).length;
+    $id("lcStatus").textContent = motivo || ("✓ Fechado" + (removidas ? " · " + removidas + " linha(s) serão excluídas" : ""));
+    $id("lcBarra").classList.toggle("is-fechado", !motivo);
+    contras.forEach(function (l) {
+      if (!l.restoEl) return;
+      const resto = restanteDe(l, t);
+      l.restoEl.hidden = !resto;
+      if (!resto) return;
+      // linha vazia recebe o que falta; linha já preenchida diz para quanto o valor vai mudar
+      l.restoEl.textContent = !l.centavos ? "Usar o restante: " + moeda(resto.centavos)
+        : (resto.centavos > l.centavos ? "Completar para " : "Ajustar para ") + moeda(resto.centavos);
+    });
+    $id("mvSalvar").disabled = !!motivo || enviando;
+  }
+  dataEl.addEventListener("input", atualizar);
+
+  // ── abrir, preencher, enviar ─────────────────────────────────────
+  function reiniciar() {
+    form.reset();
+    principal = { conta: null, lado: "D", centavos: 0 };
+    contras = []; originais = []; soltas = []; editandoId = null; enviando = false;
+    erro.hidden = true;
+    $id("lcPrincipalErro").hidden = true;
+    $id("lcPrincipal").classList.remove("tem-erro");
+    valorPrincipal.classList.remove("is-invalid");
+    acPrincipal.limpar();
+    fecharPicker();
+    desenharPrincipal(); desenharLinhas(); desenharSoltas();
+  }
+  function novo(dataISO) {
+    reiniciar();
+    $id("mvTitulo").textContent = "Novo lançamento";
+    dataEl.value = dataISO || "";
+    atualizar();
+    modal.show();
+  }
+  function editar(mov, doGrupo) {
+    reiniciar();
+    editandoId = mov.id;
+    originais = doGrupo.map(function (l) { return l.id; });
+    $id("mvTitulo").textContent = "Editar lançamento";
+    dataEl.value = mov.data;
+    $id("mvHistorico").value = mov.historico;
+    $id("mvDocumento").value = mov.documento;
+    acPrincipal.definir(mov.conta_detalhe);
+    principal.mov_id = mov.id;
+    principal.lado = mov.lado;
+    principal.centavos = Math.round(Number(mov.quantia) * 100);
+    valorPrincipal.value = moeda(principal.centavos);
+    contras = doGrupo.filter(function (l) { return l.id !== mov.id; }).map(function (l) {
+      return { conta: l.conta_detalhe, lado: l.lado, centavos: Math.round(Number(l.quantia) * 100), mov_id: l.id, auto: false };
+    });
+    desenharPrincipal(); desenharLinhas(); atualizar();
+    carregarSoltas();
+    modal.show();
+  }
+  function mostrarErros(json) {
+    const e = json.errors || {};
+    erro.textContent = [].concat.apply([], Object.keys(e).map(function (k) { return e[k]; })).join(" ") || "Não foi possível salvar.";
+    erro.hidden = false;
+    Object.keys(json.linhas || {}).forEach(function (k) {
+      const i = Number(k);
+      const alvo = i === 0 ? { erroEl: $id("lcPrincipalErro"), caixa: $id("lcPrincipal") } : contras[i - 1];
+      if (!alvo) return;
+      alvo.erroEl.textContent = json.linhas[k];
+      alvo.erroEl.hidden = false;
+      alvo.caixa.classList.add("tem-erro");
+    });
+    erro.scrollIntoView({ block: "nearest" });
+  }
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if ($id("mvSalvar").disabled) return;
+    erro.hidden = true;
+    const linhas = [principal].concat(contras).map(function (l) {
+      return { conta_id: l.conta.id, lado: l.lado, quantia: (l.centavos / 100).toFixed(2).replace(".", ","), mov_id: l.mov_id || null };
+    });
+    const corpo = new FormData();
+    corpo.append("data", dataEl.value);
+    corpo.append("historico", $id("mvHistorico").value);
+    corpo.append("documento", $id("mvDocumento").value);
+    corpo.append("linhas", JSON.stringify(linhas));
+    const url = editandoId ? cfg.editarUrl.replace("/0/", "/" + editandoId + "/") : cfg.criarUrl;
+    enviando = true; atualizar();
+    fetch(url, { method: "POST", headers: { "X-CSRFToken": cfg.csrf, "X-Requested-With": "XMLHttpRequest" }, body: corpo })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); })
+      .then(function (res) {
+        if (res.ok) { window.location.reload(); return; }
+        enviando = false; atualizar(); mostrarErros(res.json);
+      })
+      .catch(function () {
+        enviando = false; atualizar();
+        mostrarErros({ errors: { __all__: ["Não foi possível salvar. Verifique a conexão e tente de novo."] } });
+      });
+  });
+  $id("lcAdicionar").addEventListener("click", abrirPicker);
+  $id("lcPickerFechar").addEventListener("click", fecharPicker);
+
+  principal = { conta: null, lado: "D", centavos: 0 }; contras = []; originais = [];
+  return { novo: novo, editar: editar };
+};
+</script>

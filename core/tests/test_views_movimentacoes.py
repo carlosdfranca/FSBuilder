@@ -1,4 +1,5 @@
 import io
+import json
 from datetime import date, datetime
 from decimal import Decimal as D
 
@@ -153,92 +154,220 @@ class ListaMovimentacoesTests(ViewsMixin, TestCase):
 
 
 class CriarEditarExcluirTests(ViewsMixin, TestCase):
+    """Os lançamentos pela tela têm conta principal + contrapartidas e só gravam se fecharem."""
+
     def setUp(self):
         self.montar()
         self.como(self.master)
 
-    def test_criar(self):
-        r = self.client.post(self.url("movimentacao_criar"), self.form(valor="1.234,56"))
-        self.assertEqual(r.status_code, 200)
-        m = Movimentacao.objects.get()
-        self.assertEqual((m.valor, m.data, m.conta, m.origem, m.criado_por, m.empresa), (D("1234.56"), date(2025, 3, 10), self.caixa, "manual", self.master, self.empresa))
-        self.assertEqual(r.json()["item"]["valor"], "1234.56")
+    def linha(self, conta, lado, quantia, mov_id=None):
+        return {"conta_id": conta.id, "lado": lado, "quantia": quantia, "mov_id": mov_id}
 
-    def test_valor_negativo(self):
-        self.client.post(self.url("movimentacao_criar"), self.form(conta_id=self.despesa.id, valor="-200,00"))
-        self.assertEqual(Movimentacao.objects.get().valor, D("-200.00"))
+    def payload(self, *linhas, **extra):
+        linhas = linhas or (self.linha(self.caixa, "D", "500,00"), self.linha(self.receita, "C", "500,00"))
+        dados = {"data": "2025-03-10", "historico": "Teste", "documento": "NF 1", "linhas": json.dumps(list(linhas))}
+        dados.update(extra)
+        return dados
 
-    def test_erros_de_formulario(self):
-        for campo, dados in (("data", {"data": "10/03/2025"}), ("conta", {"conta_id": ""}), ("valor", {"valor": "abc"})):
-            r = self.client.post(self.url("movimentacao_criar"), self.form(**dados))
-            self.assertEqual(r.status_code, 400, campo)
-            self.assertIn(campo, r.json()["errors"])
+    def criar(self, *linhas, **extra):
+        return self.client.post(self.url("movimentacao_criar"), self.payload(*linhas, **extra))
+
+    def valores(self):
+        return {m.conta.codigo: m.valor for m in Movimentacao.objects.select_related("conta")}
+
+    def test_um_para_um(self):
+        r = self.criar(self.linha(self.caixa, "D", "1234,56"), self.linha(self.receita, "C", "1234,56"))
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.valores(), {"1.01.01": D("1234.56"), "3.01.01": D("1234.56")})
+        a, b = Movimentacao.objects.all()
+        self.assertEqual(a.partida, b.partida)
+        self.assertIsNotNone(a.partida)
+        self.assertEqual((a.origem, a.criado_por, a.empresa, a.historico), ("manual", self.master, self.empresa, "Teste"))
+
+    def test_sinal_vem_da_natureza_da_conta(self):
+        # pagar uma despesa: débito na despesa (reduz o resultado), crédito no caixa (reduz o ativo)
+        self.criar(self.linha(self.despesa, "D", "200"), self.linha(self.caixa, "C", "200"))
+        self.assertEqual(self.valores(), {"3.01.02": D("-200"), "1.01.01": D("-200")})
+
+    def test_um_para_varias(self):
+        r = self.criar(
+            self.linha(self.receita, "C", "1000"), self.linha(self.caixa, "D", "900"), self.linha(self.despesa, "D", "100")
+        )
+        self.assertEqual(r.json()["qtd"], 3)
+        self.assertEqual(ms.datas_desbalanceadas(self.fundo), [])
+
+    def test_nao_grava_o_que_nao_fecha(self):
+        casos = (
+            [self.linha(self.caixa, "D", "500")],  # sem contrapartida
+            [self.linha(self.caixa, "D", "500"), self.linha(self.receita, "C", "499,99")],
+            [self.linha(self.caixa, "D", "500"), self.linha(self.receita, "D", "500")],
+            [self.linha(self.caixa, "D", "500"), self.linha(self.caixa, "C", "500")],  # conta repetida
+            [self.linha(self.caixa, "D", "0"), self.linha(self.receita, "C", "0")],
+            [self.linha(self.caixa, "D", "-5"), self.linha(self.receita, "C", "-5")],
+            [self.linha(self.caixa, "X", "5"), self.linha(self.receita, "C", "5")],
+        )
+        for linhas in casos:
+            self.assertEqual(self.criar(*linhas).status_code, 400, linhas)
         self.assertEqual(Movimentacao.objects.count(), 0)
 
-    def test_regras_de_negocio_viram_erro_400(self):
+    def test_dados_ilegiveis(self):
+        for dados in ({"data": "10/03/2025"}, {"linhas": "x"}, {"linhas": "{}"}, {"linhas": "[]"}, {"linhas": "[1]"}):
+            self.assertEqual(self.criar(**dados).status_code, 400, dados)
+        self.assertEqual(Movimentacao.objects.count(), 0)
+
+    def test_erro_aponta_a_linha(self):
         sintetica = Conta.objects.get(codigo="1.01")
-        r = self.client.post(self.url("movimentacao_criar"), self.form(conta_id=sintetica.id))
+        r = self.criar(self.linha(self.receita, "C", "5"), self.linha(sintetica, "D", "5"))
         self.assertEqual(r.status_code, 400)
-        self.assertIn("sintética", r.json()["errors"]["__all__"][0])
+        self.assertIn("sintética", r.json()["linhas"]["1"])
+
+    def test_periodo_finalizado_bloqueia(self):
         self.periodo(status="finalizada")
-        r = self.client.post(self.url("movimentacao_criar"), self.form())
+        r = self.criar()
         self.assertEqual(r.status_code, 400)
         self.assertIn("finalizado", r.json()["errors"]["__all__"][0])
+        self.assertEqual(Movimentacao.objects.count(), 0)
+
+    def test_saldo_inicial_posterior_bloqueia_o_lancamento_inteiro(self):
+        ms.definir_saldo_inicial(self.fundo, self.caixa, date(2025, 6, 30), D("1"))
+        r = self.criar()
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("0", r.json()["linhas"])
         self.assertEqual(Movimentacao.objects.count(), 0)
 
     def test_perfis_sem_permissao(self):
         for u in (self.member, self.viewer):
             self.como(u)
-            self.assertEqual(self.client.post(self.url("movimentacao_criar"), self.form()).status_code, 403, u.username)
+            self.assertEqual(self.criar().status_code, 403, u.username)
         self.assertEqual(Movimentacao.objects.count(), 0)
 
     def test_admin_da_empresa_e_admin_da_plataforma_podem(self):
         self.como(self.admin_emp)
-        self.assertEqual(self.client.post(self.url("movimentacao_criar"), self.form()).status_code, 200)
+        self.assertEqual(self.criar().status_code, 200)
         self.como(self.plataforma)
         s = self.client.session
         s["empresa_ativa_id"] = self.empresa.id
         s.save()
-        self.assertEqual(self.client.post(self.url("movimentacao_criar"), self.form(documento="NF 2")).status_code, 200)
+        self.assertEqual(self.criar(documento="NF 2").status_code, 200)
 
     def test_nao_lanca_em_fundo_de_outra_empresa(self):
         self.como(self.estranho)
-        self.assertEqual(self.client.post(self.url("movimentacao_criar"), self.form()).status_code, 404)
+        self.assertEqual(self.criar().status_code, 404)
 
-    def test_editar(self):
-        m = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 10), D("10"))
-        r = self.client.post(self.url("movimentacao_editar", m.id), self.form(valor="99,90", historico="Corrigido"))
-        self.assertEqual(r.status_code, 200)
-        m.refresh_from_db()
-        self.assertEqual((m.valor, m.historico, m.atualizado_por), (D("99.90"), "Corrigido", self.master))
+    def test_editar_troca_inclui_e_remove_linhas(self):
+        self.criar(
+            self.linha(self.receita, "C", "100"), self.linha(self.caixa, "D", "90"), self.linha(self.despesa, "D", "10")
+        )
+        principal = Movimentacao.objects.get(conta=self.receita)
+        caixa = Movimentacao.objects.get(conta=self.caixa)
+        r = self.client.post(self.url("movimentacao_editar", principal.id), self.payload(
+            self.linha(self.receita, "C", "50", principal.id), self.linha(self.caixa, "D", "50", caixa.id),
+            historico="Corrigido",
+        ))
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.valores(), {"3.01.01": D("50"), "1.01.01": D("50")})
+        principal.refresh_from_db()
+        self.assertEqual((principal.historico, principal.atualizado_por), ("Corrigido", self.master))
+
+    def test_completa_uma_movimentacao_solta_com_conta_nova(self):
+        m = ms.criar_movimentacao(self.fundo, self.receita, date(2025, 3, 10), D("500"))
+        r = self.client.post(self.url("movimentacao_editar", m.id), self.payload(
+            self.linha(self.receita, "C", "500", m.id), self.linha(self.caixa, "D", "500")
+        ))
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(Movimentacao.objects.count(), 2)
+        self.assertEqual(ms.datas_desbalanceadas(self.fundo), [])
+
+    def test_vincula_uma_solta_ja_digitada_sem_duplicar(self):
+        a = ms.criar_movimentacao(self.fundo, self.receita, date(2025, 3, 10), D("500"))
+        b = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 10), D("500"), historico="Antigo")
+        soltas = self.client.get(self.url("movimentacoes_soltas") + f"?data=2025-03-10&exceto={a.id}").json()["itens"]
+        self.assertEqual([s["id"] for s in soltas], [b.id])
+        r = self.client.post(self.url("movimentacao_editar", a.id), self.payload(
+            self.linha(self.receita, "C", "500", a.id), self.linha(self.caixa, "D", "500", b.id), historico=""
+        ))
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(Movimentacao.objects.count(), 2)
+        a.refresh_from_db()
+        b.refresh_from_db()
+        self.assertEqual(a.partida, b.partida)
+        self.assertEqual(b.historico, "Antigo")
+
+    def test_so_vincula_solta_manual_do_mesmo_fundo_e_data(self):
+        a = ms.criar_movimentacao(self.fundo, self.receita, date(2025, 3, 10), D("500"))
+        outra_data = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 11), D("500"))
+        outro_fundo = ms.criar_movimentacao(
+            self.montar_fundo("F2", "22.222.222/0001-22"), self.caixa, date(2025, 3, 10), D("500")
+        )
+        lote = LoteImportacaoMovimentacao.objects.create(fundo=self.fundo, nome_arquivo="a.xlsx", sha256="x", qtd_linhas=1)
+        importada = Movimentacao.objects.create(fundo=self.fundo, empresa=self.empresa, conta=self.caixa,
+                                                data=date(2025, 3, 10), valor=D("500"), origem="importado", lote=lote)
+        for alvo in (outra_data, outro_fundo, importada):
+            r = self.client.post(self.url("movimentacao_editar", a.id), self.payload(
+                self.linha(self.receita, "C", "500", a.id), self.linha(self.caixa, "D", "500", alvo.id)
+            ))
+            self.assertEqual(r.status_code, 400, alvo.id)
+            alvo.refresh_from_db()
+            self.assertIsNone(alvo.partida)
 
     def test_nao_edita_nem_exclui_importada(self):
         lote = LoteImportacaoMovimentacao.objects.create(fundo=self.fundo, nome_arquivo="a.xlsx", sha256="x", qtd_linhas=1)
         m = Movimentacao.objects.create(fundo=self.fundo, empresa=self.empresa, conta=self.caixa, data=date(2025, 1, 5),
                                         valor=D("1"), origem="importado", lote=lote)
-        self.assertEqual(self.client.post(self.url("movimentacao_editar", m.id), self.form()).status_code, 400)
+        self.assertEqual(self.client.post(self.url("movimentacao_editar", m.id), self.payload()).status_code, 400)
         self.assertEqual(self.client.post(self.url("movimentacao_excluir", m.id)).status_code, 400)
         self.assertTrue(Movimentacao.objects.filter(pk=m.pk).exists())
 
     def test_nao_edita_em_periodo_finalizado(self):
-        m = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 10), D("10"))
-        self.periodo(status="finalizada")
-        r = self.client.post(self.url("movimentacao_editar", m.id), self.form(valor="1,00"))
+        self.criar()
+        m = Movimentacao.objects.get(conta=self.caixa)
+        PeriodoDF.objects.filter(fundo=self.fundo, ano=2025).update(status="finalizada")
+        r = self.client.post(self.url("movimentacao_editar", m.id), self.payload(
+            self.linha(self.caixa, "D", "1", m.id), self.linha(self.receita, "C", "1"), data="2026-01-10"
+        ))
         self.assertEqual(r.status_code, 400)
         m.refresh_from_db()
-        self.assertEqual(m.valor, D("10.00"))
+        self.assertEqual(m.valor, D("500.00"))
+        self.assertEqual(self.client.post(self.url("movimentacao_excluir", m.id)).status_code, 400)
 
-    def test_excluir(self):
-        m = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 10), D("10"))
-        self.assertEqual(self.client.post(self.url("movimentacao_excluir", m.id)).status_code, 200)
-        self.assertFalse(Movimentacao.objects.exists())
+    def test_excluir_apaga_o_lancamento_inteiro(self):
+        self.criar()
+        solta = ms.criar_movimentacao(self.fundo, self.despesa, date(2025, 3, 10), D("-1"))
+        m = Movimentacao.objects.get(conta=self.caixa)
+        r = self.client.post(self.url("movimentacao_excluir", m.id))
+        self.assertEqual(r.json()["qtd"], 2)
+        self.assertEqual(list(Movimentacao.objects.all()), [solta])
 
     def test_excluir_exige_permissao_e_so_aceita_post(self):
         m = ms.criar_movimentacao(self.fundo, self.caixa, date(2025, 3, 10), D("10"))
         self.assertEqual(self.client.get(self.url("movimentacao_excluir", m.id)).status_code, 405)
         self.como(self.viewer)
         self.assertEqual(self.client.post(self.url("movimentacao_excluir", m.id)).status_code, 403)
+        self.assertEqual(self.client.get(self.url("movimentacoes_soltas") + "?data=2025-03-10").status_code, 403)
         self.assertTrue(Movimentacao.objects.exists())
+
+    def test_tela_avisa_as_datas_que_nao_fecham(self):
+        ms.criar_movimentacao(self.fundo, self.receita, date(2025, 3, 10), D("500"))
+        r = self.client.get(self.url("movimentacoes_fundo"))
+        self.assertContains(r, "Débitos e créditos não batem")
+        self.assertContains(r, "?data_ini=2025-03-10&data_fim=2025-03-10")
+        self.criar(data="2025-04-01")
+        m = Movimentacao.objects.get(conta=self.caixa)
+        r = self.client.get(self.url("movimentacoes_fundo"))
+        self.assertContains(r, "2 linhas")
+        self.assertContains(r, str(m.partida))
+
+    def test_tela_sem_aviso_quando_tudo_fecha(self):
+        self.criar()
+        r = self.client.get(self.url("movimentacoes_fundo"))
+        self.assertNotContains(r, "Débitos e créditos não batem")
+        self.assertContains(r, 'id="lcBarra"')
+
+    def test_importacao_avisa_sem_recusar(self):
+        arquivo = SimpleUploadedFile("m.xlsx", xlsx([[datetime(2025, 3, 10), "1.01.01", 500, ""]]))
+        r = self.client.post(self.url("movimentacoes_importar"), {"arquivo": arquivo})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertIn("não batem em 10/03/2025 (R$ 500,00)", r.json()["mensagem"])
 
 
 class ImportarViewTests(ViewsMixin, TestCase):
@@ -275,9 +404,13 @@ class ImportarViewTests(ViewsMixin, TestCase):
         self.assertEqual(self.client.post(self.url("movimentacoes_importar"), {}).status_code, 400)
 
     def test_arquivo_repetido(self):
-        linhas = [(datetime(2025, 3, 10), "1.01.01", 500, "")]
-        self.assertEqual(self.enviar(linhas).status_code, 200)
-        r = self.enviar(linhas)
+        # os mesmos bytes nas duas vezes: o .xlsx guarda a hora de criação e mudaria o SHA-256
+        conteudo = xlsx([(datetime(2025, 3, 10), "1.01.01", 500, "")])
+        enviar = lambda: self.client.post(
+            self.url("movimentacoes_importar"), {"arquivo": SimpleUploadedFile("m.xlsx", conteudo)}
+        )
+        self.assertEqual(enviar().status_code, 200)
+        r = enviar()
         self.assertEqual(r.status_code, 400)
         self.assertIn("já foi importado", r.json()["erros"][0]["mensagem"])
 
